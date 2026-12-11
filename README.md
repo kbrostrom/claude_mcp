@@ -6,7 +6,7 @@ A thin GitHub OAuth wrapper exposed as an MCP server on Cloudflare Workers. Lets
 
 - Acts as an OAuth 2.1 provider for claude.ai (handled by `@cloudflare/workers-oauth-provider`)
 - Delegates user authentication to GitHub via standard GitHub OAuth
-- Exposes ten MCP tools: `list_repos`, `create_repo`, `read_file`, `create_branch`, `commit_files`, `open_pr`, `get_pr_status`, plus `get_upload_url` / `commit_from_blob` / `list_my_blobs` for the upload flow (default for everything beyond trivially small generated content)
+- Exposes MCP tools for repositories (`list_repos`, `create_repo`, `read_file`, `list_branches`, `create_branch`, `commit_files`, `open_pr`, `get_pr_status`), issues (`list_issues`, `get_issue`, `list_milestones`), GitHub Actions (`run_workflow`, `get_workflow_run`), plus `get_upload_url` / `commit_from_blob` / `list_my_blobs` for the upload flow (default for everything beyond trivially small generated content)
 
 ## One-time setup
 
@@ -150,6 +150,16 @@ In the Cloudflare dashboard, R2 > claude-mcp-uploads > Settings > Object lifecyc
 - Delete objects after: 7 days
 
 This catches orphaned blobs from interrupted upload flows.
+
+## Running workflows
+
+`run_workflow` starts a GitHub Actions workflow as the signed-in person, and `get_workflow_run` reports how the run went. Starting a workflow runs code that holds the repository's secrets, so `run_workflow` only starts what `RUNNABLE_WORKFLOWS` in `src/mcp-agent.ts` lists, and always from the branch listed there:
+
+| Repository | Workflows | Branch |
+| --- | --- | --- |
+| `boodleai/baby-previews` | `publish.yml`, `retire.yml` | `main` |
+
+To allow another workflow, add it to that list and deploy. The person needs write access to the repository; the `repo` permission the server already asks GitHub for covers the rest, so nobody has to sign in again.
 
 ## Adding more tools
 
