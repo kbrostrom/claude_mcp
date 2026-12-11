@@ -28,10 +28,26 @@ const UPLOAD_URL_TTL_SECONDS = 3600;
 // that were never committed.
 const BLOB_MAX_AGE_SECONDS = 24 * 3600;
 
+// Workflows this server may start, per repository, and the one branch each is started from.
+// Starting a workflow runs code that holds the repository's secrets, so the list is closed:
+// a repository or workflow file that is not here is refused before GitHub is called. The
+// branch is fixed for the same reason — a workflow file on another branch is different code.
+const RUNNABLE_WORKFLOWS: Record<string, { ref: string; workflows: string[] }> = {
+  "boodleai/baby-previews": {
+    ref: "main",
+    workflows: ["publish.yml", "retire.yml"],
+  },
+};
+
+// After a dispatch GitHub takes a moment to create the run. Look for it this many times,
+// this far apart, before reporting that it was started but not yet found.
+const RUN_LOOKUP_ATTEMPTS = 6;
+const RUN_LOOKUP_INTERVAL_MS = 2000;
+
 export class GitHubMCP extends McpAgent<Env, unknown, GitHubUserProps> {
   server = new McpServer({
     name: "github-mcp",
-    version: "0.7.0",
+    version: "0.8.0",
   });
 
   private get octokit() {
@@ -591,6 +607,216 @@ export class GitHubMCP extends McpAgent<Env, unknown, GitHubUserProps> {
     );
 
     // ====================================================================
+    // Branches and GitHub Actions
+    // ====================================================================
+
+    this.server.tool(
+      "list_branches",
+      "List branches in a repository, optionally only those whose name starts with a prefix (e.g. prefix 'baby/' or 'baby/octocat'). Returns each branch's name and head commit SHA.",
+      {
+        owner: z.string(),
+        repo: z.string(),
+        prefix: z
+          .string()
+          .optional()
+          .describe("Only branches whose name starts with this, e.g. 'baby/'"),
+        per_page: z.number().int().min(1).max(100).default(100),
+        page: z.number().int().min(1).default(1),
+      },
+      async ({ owner, repo, prefix, per_page, page }) => {
+        const { data } = await this.octokit.rest.git.listMatchingRefs({
+          owner,
+          repo,
+          ref: `heads/${prefix ?? ""}`,
+          per_page,
+          page,
+        });
+        const branches = data.map((r) => ({
+          name: r.ref.replace(/^refs\/heads\//, ""),
+          sha: r.object.sha,
+        }));
+        return {
+          content: [{ type: "text", text: JSON.stringify(branches, null, 2) }],
+        };
+      }
+    );
+
+    this.server.tool(
+      "run_workflow",
+      `Start a GitHub Actions workflow (workflow_dispatch) as the authenticated user and return the run it created. Only these workflows can be started, each from its fixed branch: ${describeRunnableWorkflows()}. Pass the workflow's inputs as strings. Follow up with get_workflow_run to see how the run went.`,
+      {
+        owner: z.string(),
+        repo: z.string(),
+        workflow: z
+          .string()
+          .describe("Workflow file name, e.g. 'publish.yml'"),
+        inputs: z
+          .record(z.string())
+          .default({})
+          .describe("Inputs the workflow declares, as strings"),
+      },
+      async ({ owner, repo, workflow, inputs }) => {
+        const allowed = RUNNABLE_WORKFLOWS[`${owner}/${repo}`.toLowerCase()];
+        if (!allowed || !allowed.workflows.includes(workflow)) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: `This server does not start ${workflow} in ${owner}/${repo}. It can start: ${describeRunnableWorkflows()}.`,
+              },
+            ],
+            isError: true,
+          };
+        }
+
+        // GitHub's dispatch call returns nothing, so the run is found afterwards by
+        // who started it and when. The clock is read from GitHub's own reply to stay
+        // clear of any drift between this Worker and GitHub.
+        try {
+          const before = await this.octokit.rest.repos.get({ owner, repo });
+          const serverNow = Date.parse(before.headers.date ?? "") || Date.now();
+          const since = new Date(serverNow - 5000).toISOString();
+
+          await this.octokit.rest.actions.createWorkflowDispatch({
+            owner,
+            repo,
+            workflow_id: workflow,
+            ref: allowed.ref,
+            inputs,
+          });
+
+          for (let attempt = 0; attempt < RUN_LOOKUP_ATTEMPTS; attempt++) {
+            await new Promise((resolve) =>
+              setTimeout(resolve, RUN_LOOKUP_INTERVAL_MS)
+            );
+            const { data } = await this.octokit.rest.actions.listWorkflowRuns({
+              owner,
+              repo,
+              workflow_id: workflow,
+              event: "workflow_dispatch",
+              actor: this.userProps.login,
+              created: `>=${since}`,
+              per_page: 5,
+            });
+            const run = data.workflow_runs[0];
+            if (run) {
+              return {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify(
+                      {
+                        status: "started",
+                        run_id: run.id,
+                        title: run.display_title,
+                        url: run.html_url,
+                        started_by: this.userProps.login,
+                      },
+                      null,
+                      2
+                    ),
+                  },
+                ],
+              };
+            }
+          }
+
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    status: "started",
+                    run_id: null,
+                    note: "GitHub accepted the request but the run has not appeared yet. It is listed on the repository's Actions page.",
+                    url: `https://github.com/${owner}/${repo}/actions/workflows/${workflow}`,
+                  },
+                  null,
+                  2
+                ),
+              },
+            ],
+          };
+        } catch (err: unknown) {
+          const e = err as {
+            status?: number;
+            message?: string;
+            response?: { data?: { message?: string } };
+          };
+          const status = e?.status;
+          const ghMessage =
+            e?.response?.data?.message ?? e?.message ?? "unknown error";
+          let hint = "";
+          if (status === 404) {
+            hint =
+              " The workflow file may not exist on that branch, or you may not have access to the repository.";
+          } else if (status === 403) {
+            hint =
+              " Starting a workflow needs write access to the repository.";
+          } else if (status === 422) {
+            hint =
+              " The inputs may not match what the workflow declares.";
+          }
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Failed to start ${workflow}: ${ghMessage} (HTTP ${status ?? "?"}).${hint}`,
+              },
+            ],
+            isError: true,
+          };
+        }
+      }
+    );
+
+    this.server.tool(
+      "get_workflow_run",
+      "Get the state of a GitHub Actions run: whether it is queued, in progress or completed, its conclusion, and each job with the step that failed, if any. Use the run_id from run_workflow.",
+      {
+        owner: z.string(),
+        repo: z.string(),
+        run_id: z.number().int(),
+      },
+      async ({ owner, repo, run_id }) => {
+        const { data: run } = await this.octokit.rest.actions.getWorkflowRun({
+          owner,
+          repo,
+          run_id,
+        });
+        const { data: jobs } =
+          await this.octokit.rest.actions.listJobsForWorkflowRun({
+            owner,
+            repo,
+            run_id,
+            per_page: 100,
+          });
+        const summary = {
+          run_id: run.id,
+          title: run.display_title,
+          workflow: run.path,
+          status: run.status,
+          conclusion: run.conclusion,
+          started_by: run.actor?.login ?? null,
+          created_at: run.created_at,
+          updated_at: run.updated_at,
+          url: run.html_url,
+          jobs: jobs.jobs.map((j) => ({
+            name: j.name,
+            status: j.status,
+            conclusion: j.conclusion,
+            failed_step:
+              j.steps?.find((s) => s.conclusion === "failure")?.name ?? null,
+          })),
+        };
+        return {
+          content: [{ type: "text", text: JSON.stringify(summary, null, 2) }],
+        };
+      }
+    );
+
+    // ====================================================================
     // Large-file upload flow
     // ====================================================================
 
@@ -842,6 +1068,19 @@ export class GitHubMCP extends McpAgent<Env, unknown, GitHubUserProps> {
       }
     );
   }
+}
+
+/**
+ * The workflows run_workflow may start, as text for the tool description and for
+ * the refusal message, so both always match the list the tool enforces.
+ */
+function describeRunnableWorkflows(): string {
+  return Object.entries(RUNNABLE_WORKFLOWS)
+    .map(
+      ([repo, { ref, workflows }]) =>
+        `${repo} (${workflows.join(", ")} on ${ref})`
+    )
+    .join("; ");
 }
 
 /**
